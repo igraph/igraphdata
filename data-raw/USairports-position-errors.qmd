@@ -1,0 +1,363 @@
+---
+title: "USairports: fixing the `Position` vertex attribute"
+subtitle: "<https://github.com/igraph/igraphdata/issues/64>"
+format: gfm
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r setup}
+library(igraph, warn.conflicts = FALSE)
+library(ggplot2)
+
+# Print data frames as tables, without row names
+knit_print.data.frame <- function(x, ...) {
+  knitr::asis_output(paste(knitr::kable(x, row.names = FALSE), collapse = "\n"))
+}
+registerS3method("knit_print", "data.frame", knit_print.data.frame, envir = asNamespace("knitr"))
+
+# After: the data in this source tree
+load(here::here("data", "USairports.rda"))
+g <- USairports
+
+# Before: the snapshot committed before the fix
+before <- read.csv(text = system2(
+  "git", c("-C", here::here(), "show", "249e354:inst/files/airports.csv"),
+  stdout = TRUE
+))
+
+pattern <- "^([NS])(\\d+)(\\d{2})(\\d{2}) ([EW])(\\d+)(\\d{2})(\\d{2})$"
+to_degrees <- function(position, which = c("lat", "lon")) {
+  i <- if (match.arg(which) == "lat") 1:4 else 5:8
+  ok <- grepl(pattern, position)
+  part <- function(j) ifelse(ok, sub(pattern, paste0("\\", j), position), NA)
+  sign <- ifelse(part(i[1]) %in% c("S", "W"), -1, 1)
+  sign * (as.numeric(part(i[2])) + as.numeric(part(i[3])) / 60 + as.numeric(part(i[4])) / 3600)
+}
+miles_between <- function(lat1, lon1, lat2, lon2) {
+  r <- pi / 180
+  a <- sin((lat2 - lat1) * r / 2)^2 +
+    cos(lat1 * r) * cos(lat2 * r) * sin((lon2 - lon1) * r / 2)^2
+  2 * 3958.8 * asin(sqrt(a))
+}
+
+v <- data.frame(id = seq_len(vcount(g)), name = V(g)$name, City = V(g)$City)
+v$state <- sub(".*, ", "", v$City)
+v$before <- before$Position[match(v$name, before$name)]
+v$after <- V(g)$Position
+v$lat_before <- to_degrees(v$before, "lat")
+v$lon_before <- to_degrees(v$before, "lon")
+v$lat_after <- to_degrees(v$after, "lat")
+v$lon_after <- to_degrees(v$after, "lon")
+v$moved <- round(miles_between(v$lat_before, v$lon_before, v$lat_after, v$lon_after))
+
+at <- function(code, column) v[[column]][v$name == code]
+
+# Before/after table for some vertices
+show <- function(codes) {
+  out <- v[match(codes, v$name), c("id", "name", "City", "before", "after", "moved")]
+  out$moved <- ifelse(is.na(out$moved), "(was unreadable)", out$moved)
+  names(out) <- c("vertex", "name", "City", "Position before", "Position after", "moved (miles)")
+  out
+}
+
+# States of the neighbours of a vertex, e.g. "AK (5)"
+neighbour_states <- function(code) {
+  nb <- unique(as.integer(neighbors(g, code, mode = "all")))
+  tab <- sort(table(v$state[nb]), decreasing = TRUE)
+  paste0(names(tab), " (", tab, ")", collapse = ", ")
+}
+
+# Miles between a vertex's position after the fix and a given position
+miles_to <- function(code, position) {
+  round(miles_between(at(code, "lat_after"), at(code, "lon_after"),
+                      to_degrees(position, "lat"), to_degrees(position, "lon")), 1)
+}
+
+# Map of a vertex before (red) and after (green), with its neighbours
+world <- map_data("world")
+plot_vertex <- function(code) {
+  nb <- v[unique(as.integer(neighbors(g, code, mode = "all"))), ]
+  pts <- rbind(
+    data.frame(lon = nb$lon_after, lat = nb$lat_after, name = nb$name, role = "neighbour"),
+    data.frame(lon = at(code, "lon_before"), lat = at(code, "lat_before"), name = code, role = "before"),
+    data.frame(lon = at(code, "lon_after"), lat = at(code, "lat_after"), name = code, role = "after")
+  )
+  seg <- rbind(
+    data.frame(x = at(code, "lon_before"), y = at(code, "lat_before"), xend = nb$lon_after, yend = nb$lat_after, role = "before"),
+    data.frame(x = at(code, "lon_after"), y = at(code, "lat_after"), xend = nb$lon_after, yend = nb$lat_after, role = "after")
+  )
+  colours <- c(neighbour = "grey30", before = "#d7301f", after = "#1a9850")
+  ggplot() +
+    geom_polygon(data = world, aes(long, lat, group = group),
+                 fill = "grey92", colour = "grey75", linewidth = 0.2) +
+    geom_segment(data = seg, aes(x, y, xend = xend, yend = yend, colour = role), alpha = 0.5) +
+    geom_point(data = pts, aes(lon, lat, colour = role), size = 2.5) +
+    geom_text(data = pts, aes(lon, lat, label = name, colour = role),
+              vjust = -0.8, size = 3, show.legend = FALSE) +
+    scale_colour_manual(values = colours) +
+    coord_quickmap(xlim = range(pts$lon, na.rm = TRUE) + c(-5, 5),
+                   ylim = range(pts$lat, na.rm = TRUE) + c(-3, 3)) +
+    theme_minimal() +
+    labs(x = NULL, y = NULL, colour = NULL, title = paste0(code, " (", at(code, "City"), ")"))
+}
+
+# Edges whose recorded Distance doesn't fit the positions
+edges <- as_data_frame(g)
+el <- as_edgelist(g, names = FALSE)
+suspect_edges <- function(lat, lon) {
+  computed <- miles_between(lat[el[, 1]], lon[el[, 1]], lat[el[, 2]], lon[el[, 2]])
+  is.na(computed) | (edges$Distance > 0 &
+    abs(log(computed / edges$Distance)) > log(1.5) &
+    abs(computed - edges$Distance) > 50)
+}
+suspect_before <- suspect_edges(v$lat_before, v$lon_before)
+suspect_after <- suspect_edges(v$lat_after, v$lon_after)
+```
+
+## Summary
+
+**Why the positions were wrong**
+
+- `Position` was built in 2011 by scraping armcode.com, then airnav.com, then typing some positions in by hand.
+- AirNav looks airports up by **FAA code**, but the data uses IATA/BTS codes. When the two differ, the airport got another airport's position. For example, BVU (Beluga, AK) got Boulder City's position, and PTD (Port Alexander, AK) got Potsdam's.
+- KTN's position was a scraping error (`"MIAMI"`).
+
+**What we did**
+
+- Snapshotted the vertex data in `inst/files/airports.csv`, so changes can be reviewed with `git diff`.
+- Added `data-raw/USairports-download.R`:
+  - It downloads the BTS airport coordinates table (archived at the National Transportation Library), which uses the **same airport codes as the flight data**.
+  - It downloads the BTS T-100 domestic segment file for 2010 and checks the existing edges against it: 99.3% match exactly. The rest are foreign carriers, which aren't in that file. The edges stay as they are.
+  - If a server refuses the scripted download, it prints the link and where to save the file.
+- Rewrote the US airports section of `inst/getdata.R`. The scraping code is gone. It now keeps a current position if it's within 5 miles of the BTS position (smaller differences are just different reference points) and uses the BTS position otherwise.
+- Added the missing leading zeros to longitudes (e.g. `W732805` becomes `W0732805`).
+- Updated the `@source` documentation.
+
+**Result**
+
+`r sum(v$before != v$after)` positions changed; edges, names and `City` are unchanged.
+
+- Every airport in the issue now has a correct position (see the next section).
+- It also fixes errors the issue didn't list: A23, A27 and A29 (400–670 miles off), and SYB, KCQ, KCG, KNK and KGK (5–18 miles off).
+- Each edge's recorded `Distance` was compared with the distance computed from the positions. Edges that don't fit went from `r sum(suspect_before)` before to `r sum(suspect_after)` after, out of `r nrow(edges)`.
+
+**Open question:** HKB is "Healy River" (Healy, AK) in BTS, which agrees with the current position, but the flight data calls it "Healy Lake, AK" and its distances fit Healy Lake. Left unchanged.
+
+## The issue, point by point
+
+Each quote below is a sentence from the issue. "Before" is the snapshot taken before the fix; "after" is the current data.
+
+> There are several errors in the vertex attribute **Position** in the USairports data.
+
+All positions changed by the fix:
+
+```{r all-changes}
+changed <- v[v$before != v$after, ]
+show(changed$name[order(-changed$moved, changed$name)])
+```
+
+### 1. KTN
+
+> 1\. Vertex 375 (KTN) - the Position says "MIAMI" instead of the WGS coordinates.
+
+Vertex `r at("KTN", "id")` is KTN. Before: `r at("KTN", "before")`. After: `r at("KTN", "after")`.
+
+> It should be "N552115 W1314240"
+
+The new position comes from BTS. It is `r miles_to("KTN", "N552115 W1314240")` miles from the position proposed in the issue, which is the same airport.
+
+```{r ktn}
+show("KTN")
+plot_vertex("KTN")
+```
+
+### 2. IATA vs FAA LID confusion
+
+> 2\. Several vertices have incorrect Positions because of a confusion between IATA three letter codes and FAA LID three letter codes.
+
+Confirmed: the old script looked these airports up on airnav.com, which uses FAA codes. The BTS coordinates use the same codes as the flight data, so the confusion can't happen any more.
+
+> Frequently, but not always, these are the same.
+
+When the codes are the same, the old position was right and has been kept (all positions within 5 miles of BTS are kept).
+
+#### 2.a BVU and BLD
+
+> 2.a. Both vertices 448 (BVU - Boulder City, Nevada) and 575 (BLD - Beluga, Alaska) have the same position attribute, "N355651 W1145140".
+
+Note: in the data, the cities are the other way round. Vertex `r at("BVU", "id")` is BVU = `r at("BVU", "City")` and vertex `r at("BLD", "id")` is BLD = `r at("BLD", "City")`, which matches their IATA codes. Before the fix both had "N355651 W1145140". After the fix they have different positions:
+
+```{r bvu}
+show(c("BVU", "BLD"))
+```
+
+> That is the correct Position for BVU, but BLD should be "N611023 W1510243".
+
+With the cities the right way round: "N355651 W1145140" is correct for BLD (Boulder City) and is unchanged. Beluga (BVU) now has `r at("BVU", "after")`, `r miles_to("BVU", "N611023 W1510243")` miles from the position proposed in the issue.
+
+> The FAA LID for Boulder City is BLD, which probably led to the confusion.
+
+BVU is Boulder City's FAA LID, and BVU is Beluga's IATA code. Looking up "BVU" on AirNav therefore returned Boulder City.
+
+> The neighbors of the BLD vertex are all in Alaska.
+
+The neighbours of BVU (Beluga) are in: `r neighbour_states("BVU")`. The neighbours of BLD (Boulder City) are in: `r neighbour_states("BLD")`.
+
+```{r bvu-map}
+plot_vertex("BVU")
+```
+
+#### 2.b PTD
+
+> 2.b. Vertex 182 (PTD).
+
+Vertex `r at("PTD", "id")` is PTD.
+
+> The City is "Port Alexander, AK" but the Position given is for the Potsdam Municipal Airport in New York State.
+
+Before: `r at("PTD", "before")` (New York). After: `r at("PTD", "after")`, `r at("PTD", "moved")` miles away.
+
+> Note that the IATA code for the Port Alexander Seaplane Base is PTD.
+
+> PTD is the FAA LID for Potsdam, but Potsdam has no IATA code assigned.
+
+This is the same AirNav lookup problem as in 2.a.
+
+> All neighbors to this vertex are in Alaska.
+
+Neighbours are in: `r neighbour_states("PTD")`.
+
+> The correct Position for PTD is "N561449 W1343853".
+
+After the fix, PTD is `r miles_to("PTD", "N561449 W1343853")` miles from that position.
+
+```{r ptd}
+show("PTD")
+plot_vertex("PTD")
+```
+
+#### 2.c SPB
+
+> 2.c. Vertex 644 (SPB)  The City is "Charlotte Amalie, VI" but the position given is for the Scappoose Industrial Airpark in Oregon.
+
+Vertex `r at("SPB", "id")` is SPB. Before: `r at("SPB", "before")` (Oregon). After: `r at("SPB", "after")`, `r at("SPB", "moved")` miles away.
+
+> Note that the IATA code for Charlotte Amalie, VI is SPB.
+
+> SPB is the FAA LID for Scappoose, but Scappoose has no IATA code assigned.
+
+This is the same AirNav lookup problem as in 2.a.
+
+> All neighbors to this vertex are in the Virgin Islands.
+
+Neighbours are in: `r neighbour_states("SPB")`.
+
+> The correct Position for SPB is "N182019 W0645627".
+
+After the fix, SPB is `r miles_to("SPB", "N182019 W0645627")` miles from that position.
+
+```{r spb, fig.width = 9}
+show("SPB")
+plot_vertex("SPB")
+```
+
+### 3. Less clear cases
+
+> 3\. Two other vertices have problems with the Position attribute, but in these cases, it is less clear what the right answer should be.
+
+The BTS coordinates table settles both cases: it knows both codes and places each one where its neighbours are.
+
+#### 3.a RCE
+
+> 3.a Vertex 660 (RCE).
+
+Vertex `r at("RCE", "id")` is RCE.
+
+> The City is "Roche Harbor, WA" but the position given is for the Clarence E. Page Municipal Airport in Oklahoma City.
+
+Before: `r at("RCE", "before")` (Oklahoma). After: `r at("RCE", "after")`, `r at("RCE", "moved")` miles away.
+
+> Neither Roche Harbor nor Oklahoma City have an IATA code.
+
+> RCE is the FAA LID for Oklahoma City.
+
+RCE is the code BTS uses for Roche Harbor Airport, so it's the right code for the flight data. AirNav read it as an FAA code and returned the Oklahoma City airport.
+
+> All neighbors to this vertex are in Washington State.
+
+Neighbours are in: `r neighbour_states("RCE")`.
+
+> It appears that this node is really referring to Roche Harbor in which case the Position should be "N483644 W1230819" BUT the vertex name should NOT be RCE and there is no obvious choice for the name.
+
+After the fix, RCE is `r miles_to("RCE", "N483644 W1230819")` miles from that position. The name stays RCE, because that's the BTS code used by the flight data that the edges come from.
+
+> One possibility would be the FAA LID which is "WA09".
+
+Not needed: renaming would make the vertex differ from the BTS flight data.
+
+```{r rce}
+show("RCE")
+plot_vertex("RCE")
+```
+
+#### 3.b FVX
+
+> 3.b Vertex 415 (FVX).
+
+Vertex `r at("FVX", "id")` is FVX.
+
+> The City is "Grace Harbor, AK" but the position given is for Farmville Regional Airport in Virginia.
+
+Before: `r at("FVX", "before")` (Virginia). After: `r at("FVX", "after")`, `r at("FVX", "moved")` miles away.
+
+> FVX is the FAA LID for Farmville, which has no IATA code.
+
+FVX is the code BTS uses for "Grace Harbor Airport". AirNav read it as an FAA code and returned Farmville.
+
+> As far as I can tell, there is no such place as Grace Harbor, AK.
+
+> (There is a Grace Harbor Baptist Church in Sitka.)
+
+BTS lists "Grace Harbor Airport" (Grace Harbor, AK) under FVX since 1997. Its position is only given to the nearest minute, so it is approximate, but it is in southeast Alaska, next to the neighbours.
+
+> However, all of the neighbors of this vertex are in Alaska, so it seems unlikely to be a regional airport in Virginia.
+
+Neighbours are in: `r neighbour_states("FVX")`.
+
+> I do not see a good way to handle this other than to simply discard the vertex.
+
+Not needed: the vertex now has the BTS position and is kept.
+
+```{r fvx}
+show("FVX")
+plot_vertex("FVX")
+```
+
+## Check: recorded `Distance` vs positions
+
+Each edge has a recorded `Distance` (miles) from the flight data, which doesn't depend on `Position`. An edge "doesn't fit" when the distance computed from the two airports' positions differs from it by more than 50% and more than 50 miles, or when a position can't be read.
+
+```{r distance-counts}
+data.frame(
+  ` ` = c("before", "after"),
+  `edges that don't fit` = c(sum(suspect_before), sum(suspect_after)),
+  `out of` = nrow(edges),
+  check.names = FALSE
+)
+```
+
+Edges that still don't fit after the fix:
+
+```{r distance-after}
+left <- edges[suspect_after, c("from", "to", "Distance")]
+left$computed <- round(miles_between(
+  v$lat_after[el[suspect_after, 1]], v$lon_after[el[suspect_after, 1]],
+  v$lat_after[el[suspect_after, 2]], v$lon_after[el[suspect_after, 2]]
+))
+unique(left)
+```
+
+This is the HKB question from the summary: BTS and the current position say Healy (Healy River airport), while the flight data says "Healy Lake, AK" and the recorded distances fit Healy Lake.
