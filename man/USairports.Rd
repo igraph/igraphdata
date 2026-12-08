@@ -28,7 +28,11 @@ The network includes both domestic and international carriers that performed at 
 \source{
 Most of this information was downloaded from The Research and Innovative Technology Administration (RITA).
 See \url{http://www.rita.dot.gov/about_rita/} for details.
-The airport position information was collected from Wikipedia and other public online sources.
+The airport positions come from the BTS Master Coordinate table
+(Aviation Support Tables, archived at \url{https://rosap.ntl.bts.gov/view/dot/58890}),
+which uses the same airport codes as the flight data.
+Positions from earlier versions of the dataset (collected from public online sources)
+were kept when within 5 miles of the BTS position.
 }
 \usage{
 USairports

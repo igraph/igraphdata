@@ -394,97 +394,82 @@ save(karate, file="/tmp/karate.rda")
 
 #####################################################################
 ## US airport network
-
-tab <- read.csv("~/Downloads/1067890998_T_T100D_SEGMENT_ALL_CARRIER.csv")
-tab <- tab[ tab$PASSENGERS != 0, ]
-
-tab2 <- tab[,c("ORIGIN", "DEST", "UNIQUE_CARRIER_NAME", "DEPARTURES_PERFORMED", "SEATS", "PASSENGERS", "AIRCRAFT_TYPE", "DISTANCE")]
-
-vert <- rbind(data.frame(name=tab$ORIGIN, CITY=tab$ORIGIN_CITY_NAME),
-              data.frame(name=tab$DEST,CITY=tab$DEST_CITY_NAME))
-vert <- vert[ !duplicated(vert$name), ]
-
-names(tab2) <- c("from", "to", "Carrier", "Departures", "Seats", "Passengers", "Aircraft", "Distance")
-names(vert) <- c("name", "City")
+##
+## The graph (edges, and the City vertex attribute) was built in 2011 from
+## the BTS T-100 Domestic Segment (All Carriers) table for December 2010,
+## keeping rows with passengers. That download is no longer available, so
+## we start from the existing data. data-raw/USairports-download.R checks
+## the edges against a BTS file that can still be downloaded.
+##
+## Here we only fix the Position vertex attribute (igraph/igraphdata#64).
+## Run data-raw/USairports-download.R first, from the package root.
 
 library(igraph)
+load("data/USairports.rda")
 
-USairports <- graph_from_data_frame(tab2, vertices=vert)
-USairports$name <- "US airports"
+## BTS airport coordinates. They use the same airport codes as the flight data.
+## The table is a history: one row per code and period, as airports move
+## or codes get reused (e.g. XWA was Granite Point, AK until 2019, then
+## Williston, ND). Keep the row in use in December 2010.
+coord <- read.csv("data-raw/downloads/Av_Supp_T_MASTER_CORD_20211207.csv",
+                  colClasses = c(AIRPORT = "character"))
+day <- as.Date("2010-12-15")
+in_use_dec_2010 <- as.Date(coord$AIRPORT_START_DATE) <= day &
+  (coord$AIRPORT_THRU_DATE == "" | as.Date(coord$AIRPORT_THRU_DATE) >= day)
+coord <- coord[in_use_dec_2010, ]
+coord <- coord[match(V(USairports)$name, coord$AIRPORT), ]
+stopifnot(!anyNA(coord$AIRPORT))
 
-## Add positions
+## Positions are written as "N552115 W1314240": degrees, minutes, seconds.
+format_position <- function(lat_h, lat_d, lat_m, lat_s, lon_h, lon_d, lon_m, lon_s) {
+  sprintf("%s%02d%02d%02d %s%03d%02d%02d",
+          lat_h, as.integer(lat_d), as.integer(lat_m), as.integer(lat_s),
+          lon_h, as.integer(lon_d), as.integer(lon_m), as.integer(lon_s))
+}
+to_degrees <- function(hemisphere, d, m, s) {
+  sign <- ifelse(hemisphere %in% c("S", "W"), -1, 1)
+  sign * (as.numeric(d) + as.numeric(m) / 60 + as.numeric(s) / 3600)
+}
+miles_between <- function(lat1, lon1, lat2, lon2) {
+  r <- pi / 180
+  a <- sin((lat2 - lat1) * r / 2)^2 +
+    cos(lat1 * r) * cos(lat2 * r) * sin((lon2 - lon1) * r / 2)^2
+  2 * 3958.8 * asin(sqrt(a))
+}
 
-temp <- "http://www.armcode.com/airports/airport-%s.htm"
+bts_position <- with(coord, format_position(
+  LAT_HEMISPHERE, LAT_DEGREES, LAT_MINUTES, LAT_SECONDS,
+  LON_HEMISPHERE, LON_DEGREES, LON_MINUTES, LON_SECONDS
+))
 
-codes <- lapply(letters, function(x) {
-  print(x)
-  l <- readLines(sprintf(temp, x))
-  r <- grep('class="row3"', l, value=TRUE)
-  r2 <- sub("<TR><TD[^<]*</TD><TD[^<]*</TD><TD[^<]*</TD><TD[^>]*>", "", r)
-  r3 <- grep("^<", r2, invert=TRUE, value=TRUE)
-  c1 <- substr(r3, 1, 3)
-  c2 <- sub("^.*>(.*)</a></TD></TR>", "\\1", r3)
-  list(code=c1, pos=c2)
-})
+## Current positions, split into their parts ("MIAMI" gives NAs)
+pattern <- "^([NS])(\\d+)(\\d{2})(\\d{2}) ([EW])(\\d+)(\\d{2})(\\d{2})$"
+old <- V(USairports)$Position
+part <- function(i) ifelse(grepl(pattern, old), sub(pattern, paste0("\\", i), old), NA)
+old_lat <- to_degrees(part(1), part(2), part(3), part(4))
+old_lon <- to_degrees(part(5), part(6), part(7), part(8))
 
-iata <- unlist(lapply(codes, "[[", 1))
-pos  <- unlist(lapply(codes, "[[", 2))
+## Earlier positions were scraped from armcode.com and airnav.com (which
+## looks airports up by FAA code, not by IATA/BTS code), putting some
+## airports thousands of miles off.
+## Keep a current position if it is within 5 miles of the BTS one: smaller
+## differences are just the sources using slightly different reference
+## points, and keeping them keeps the change minimal.
+## Otherwise (or if it can't be parsed) use the BTS position.
+miles <- miles_between(old_lat, old_lon, coord$LATITUDE, coord$LONGITUDE)
+use_bts <- is.na(miles) | miles > 5
+kept <- format_position(part(1), part(2), part(3), part(4),   # adds missing
+                        part(5), part(6), part(7), part(8))   # leading zeros
+V(USairports)$Position <- ifelse(use_bts, bts_position, kept)
 
-miss <- setdiff(V(USairports)$name, iata)
-misspos <- sapply(miss, function(code) {
-  print(code)
-  try({
-    l <- readLines(sprintf("http://www.airnav.com/airport/%s", code))
-    e <- grep("Lat/Long:&nbsp;", l, value=TRUE)
-    e2 <- sub("^.*Lat/Long:&nbsp;.*valign=top>([^<]*)<BR>.*$", "\\1", e)
-    g <- gsub("[^NSEW]", "", strsplit(e2, "/",)[[1]])
-    co <- round(as.numeric(gsub("[^0-9.]", "", strsplit(e2, "/")[[1]])))
-    paste(g, co, sep="")
-  })
-})
+save(USairports, file = "data/USairports.rda", compress = "xz", version = 2)
 
-stillmiss <- miss[sapply(misspos, inherits, "try-error")]
-stillmiss <- cbind(stillmiss, V(USairports)[stillmiss]$City)
-stillpos <- c("344059N 0902050W",
-              "664903N 1610120W",
-              "572817N 1534855W",
-              "573300N 1534500W",
-              "581000N 1523000W",
-              "574500N 1531900W",
-              "552431N 1321945W",
-              "621402N 1544405W",
-              "642215N 1611326W",
-              "635310N 1521807W",
-              "603522N 1520928W",
-              "594336N 1571533W",
-              "630150N 1633158W",
-              "551400N 1321300W",
-              "555656N 1333943W",
-              "555059N 1331340W",
-              "551421N 1320651W",
-              "581401N 1572101W",
-              "561904N 1583526W",
-              "592559N 1545827W",
-              "560021N 1603338W",
-              "605742N 1511954W",
-              "591900N 1545500W",
-              "355919N 1134836W",
-              "174449N 0644218W",
-              "181443N 0653836W",
-              "581300N 1573000W")
-
-bak <- misspos
-misspos[stillmiss[,1]] <- stillpos
-misspos <- unlist(sapply(misspos, paste, collapse=" "))
-
-misspos <- sub("([0-9]+)([NS]) ([0-9]+)([WE])", "\\2\\1 \\4\\3", misspos)
-
-iata <- c(iata, names(misspos))
-pos <- c(pos, unname(misspos))
-
-V(USairports)$Position <- pos[match(V(USairports)$name, iata)]
-
-save(USairports, file="/tmp/USairports.rda")
+## Vertex data as CSV, sorted by code, to review changes with git diff
+airports <- data.frame(name = V(USairports)$name,
+                       City = V(USairports)$City,
+                       Position = V(USairports)$Position)
+airports <- airports[order(airports$name, method = "radix"), ]
+write.csv(airports, "inst/files/airports.csv", row.names = FALSE)
 
 
 #####################################################################
