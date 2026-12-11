@@ -5,8 +5,10 @@
 
 # Data sets for the igraph R package
 
-[![Linux build status](https://travis-ci.org/igraph/igraphdata.png)](https://travis-ci.org/igraph/igraphdata)
-[![Windows build status](https://ci.appveyor.com/api/projects/status/6wov9hh8oprrpkhs?svg=true)](https://ci.appveyor.com/project/gaborcsardi/igraphdata)
+<!-- badges: start -->
+
+[![R-CMD-check](https://github.com/igraph/igraphdata/actions/workflows/R-CMD-check.yaml/badge.svg)](https://github.com/igraph/igraphdata/actions/workflows/R-CMD-check.yaml)
+<!-- badges: end -->
 
 This is a data R package, that contains network data sets,
 to be used with the igraph R package.
@@ -20,7 +22,7 @@ install.packages("igraphdata")
 ```
 
 You can install the development version from Github,
-using the [devtools package](https://github.com/hadley/devtools):
+using the [devtools package](https://github.com/r-lib/devtools):
 
 ``` r
 devtools::install_github("igraph/igraphdata")
